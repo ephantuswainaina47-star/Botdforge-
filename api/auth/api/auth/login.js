@@ -1,120 +1,71 @@
-import {
-  supabaseAdmin
-} from "../lib/supabase.js";
 
-import {
-  createSession
-} from "../lib/session.js";
+const { createClient } = require("@supabase/supabase-js");
 
-export default async function handler(req, res) {
+const supabase = createClient(
+  process.env.SUPABASE_URL,
+  process.env.SUPABASE_PUBLISHABLE_KEY,
+  {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false
+    }
+  }
+);
+
+module.exports = async function handler(req, res) {
+  res.setHeader("Cache-Control", "no-store");
+
+  if (req.method !== "POST") {
+    res.setHeader("Allow", "POST");
+    return res.status(405).json({
+      error: "Method not allowed"
+    });
+  }
+
   try {
-    if (req.method !== "POST") {
-      return res.status(405).json({
-        error: "Method not allowed."
-      });
-    }
+    const token = req.body?.access_token;
 
-    const {
-      access_token
-    } = req.body || {};
-
-    if (!access_token) {
+    if (
+      typeof token !== "string" ||
+      token.length < 20 ||
+      token.length > 10000
+    ) {
       return res.status(400).json({
-        error: "Access token is required."
+        error: "A valid access token is required."
       });
     }
 
-    /*
-     * Verify the Supabase access token.
-     */
-    const {
-      data,
-      error
-    } =
-      await supabaseAdmin.auth.getUser(
-        access_token
-      );
+    const { data, error } =
+      await supabase.auth.getUser(token);
 
     if (error || !data?.user) {
-      console.error(
-        "Supabase authentication error:",
-        error
-      );
-
       return res.status(401).json({
-        error: "Invalid authentication session."
+        error: "Supabase session is invalid or expired."
       });
     }
 
-    const user = data.user;
+    const secure =
+      process.env.NODE_ENV === "production";
 
-    /*
-     * Make sure the BotForge profile exists.
-     */
-    const {
-      data: profile,
-      error: profileError
-    } =
-      await supabaseAdmin
-        .from("profiles")
-        .upsert(
-          {
-            id: user.id,
-            email: user.email || null,
-            full_name:
-              user.user_metadata?.full_name ||
-              user.user_metadata?.name ||
-              null
-          },
-          {
-            onConflict: "id"
-          }
-        )
-        .select(
-          "id,email,full_name,role,created_at"
-        )
-        .single();
-
-    if (profileError) {
-      console.error(
-        "Profile creation error:",
-        profileError
-      );
-
-      return res.status(500).json({
-        error:
-          "Unable to create BotForge profile."
-      });
-    }
-
-    /*
-     * Create the secure BotForge session.
-     */
-    await createSession(
-      user.id,
-      res
+    res.setHeader(
+      "Set-Cookie",
+      "bf_access_token=" +
+        encodeURIComponent(token) +
+        "; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600"
     );
 
     return res.status(200).json({
       authenticated: true,
-
       user: {
-        id: profile.id,
-        email: profile.email,
-        full_name: profile.full_name,
-        role: profile.role || "user"
+        id: data.user.id,
+        email: data.user.email
       }
     });
-
   } catch (error) {
-    console.error(
-      "BotForge login error:",
-      error
-    );
+    console.error("Auth login error:", error.message);
 
     return res.status(500).json({
-      error:
-        "Unable to create BotForge session."
+      error: "Unable to create backend session."
     });
   }
-      }
+};
