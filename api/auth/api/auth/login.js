@@ -1,71 +1,74 @@
+import { supabaseAdmin } from "../lib/supabase.js";
+import { getCurrentUser } from "../lib/session.js";
 
-const { createClient } = require("@supabase/supabase-js");
-
-const supabase = createClient(
-  process.env.SUPABASE_URL,
-  process.env.SUPABASE_PUBLISHABLE_KEY,
-  {
-    auth: {
-      persistSession: false,
-      autoRefreshToken: false
-    }
-  }
-);
-
-module.exports = async function handler(req, res) {
-  res.setHeader("Cache-Control", "no-store");
-
-  if (req.method !== "POST") {
-    res.setHeader("Allow", "POST");
+export default async function handler(req, res) {
+  if (req.method !== "GET") {
+    res.setHeader("Allow", "GET");
     return res.status(405).json({
-      error: "Method not allowed"
+      error: "Method not allowed."
     });
   }
 
   try {
-    const token = req.body?.access_token;
+    const session = await getCurrentUser(req);
 
-    if (
-      typeof token !== "string" ||
-      token.length < 20 ||
-      token.length > 10000
-    ) {
-      return res.status(400).json({
-        error: "A valid access token is required."
+    if (!session) {
+      return res.status(200).json({
+        authenticated: false
       });
     }
 
-    const { data, error } =
-      await supabase.auth.getUser(token);
+    const { data: profile, error: profileError } =
+      await supabaseAdmin
+        .from("profiles")
+        .select("id,email,full_name,role,created_at")
+        .eq("id", session.userId)
+        .maybeSingle();
 
-    if (error || !data?.user) {
-      return res.status(401).json({
-        error: "Supabase session is invalid or expired."
+    if (profileError) {
+      console.error("BotForge profile error:", profileError);
+
+      return res.status(500).json({
+        authenticated: false,
+        error: "Unable to load user profile."
       });
     }
 
-    const secure =
-      process.env.NODE_ENV === "production";
+    const { data: derivConnection, error: derivError } =
+      await supabaseAdmin
+        .from("deriv_connections")
+        .select("deriv_account_id,account_type,connected")
+        .eq("user_id", session.userId)
+        .maybeSingle();
 
-    res.setHeader(
-      "Set-Cookie",
-      "bf_access_token=" +
-        encodeURIComponent(token) +
-        "; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600"
-    );
+    if (derivError) {
+      console.error("Deriv connection lookup error:", derivError);
+    }
 
     return res.status(200).json({
       authenticated: true,
       user: {
-        id: data.user.id,
-        email: data.user.email
+        id: profile?.id || session.userId,
+        email: profile?.email || null,
+        full_name: profile?.full_name || null,
+        role: profile?.role || "user",
+        created_at: profile?.created_at || null
+      },
+      deriv: {
+        connected: derivConnection?.connected || false,
+        account_id: derivConnection?.deriv_account_id || null,
+        account_type: derivConnection?.account_type || null
+      },
+      session: {
+        expires_at: session.expiresAt || null
       }
     });
   } catch (error) {
-    console.error("Auth login error:", error.message);
+    console.error("BotForge session error:", error);
 
     return res.status(500).json({
-      error: "Unable to create backend session."
+      authenticated: false,
+      error: "Session service unavailable."
     });
   }
-};
+}
