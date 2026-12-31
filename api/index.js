@@ -51,6 +51,17 @@ create table if not exists commissions (
   paid boolean not null default false,
   primary key (site_id, month)
 );
+create table if not exists subdomains (
+  name text primary key,
+  user_id uuid not null references users(id) on delete cascade,
+  code text not null unique,
+  price_cents int not null,
+  status text not null default 'pending'
+);
+create table if not exists settings (
+  key text primary key,
+  value text not null
+);
 `;
 
 // lib/db.js
@@ -59,9 +70,7 @@ var ready;
 async function query(text2, params) {
   if (!pool) {
     const env = process.env;
-    // Vercel may add a prefix such as ABC_DATABASE_URL.
-    const url = env.DATABASE_URL || env.POSTGRES_URL ||
-      env[Object.keys(env).find(k => k.endsWith("_DATABASE_URL")) || ""];
+    const url = env.DATABASE_URL || env.POSTGRES_URL || env[Object.keys(env).find((k) => k.endsWith("_DATABASE_URL")) || ""];
     if (!url) throw new Error("DATABASE_URL is missing from Vercel.");
     pool = new pg.Pool({ connectionString: url, max: 3 });
   }
@@ -334,8 +343,139 @@ var callback_default = handler("GET", async (req, res) => {
   return res.redirect(302, "/");
 });
 
-// api/auth/deriv/start.js
+// api/auth/deriv/token.js
+var token_default = handler("POST", async (req, res) => {
+  const user = await getUser(req);
+  if (!user) return res.status(401).json({ error: "Please log in first." });
+  const token = String(req.body?.token || "").trim();
+  if (!token || token.length > 500 || /\s/.test(token)) {
+    return res.status(400).json({ error: "Enter a valid Deriv API token." });
+  }
+  const reply = await fetch("https://api.derivws.com/trading/v1/options/accounts", {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Deriv-App-ID": process.env.DERIV_PAT_APP_ID || "34ANBPdRnPmbX9aUifyUs"
+    }
+  });
+  const data = await reply.json().catch(() => ({}));
+  if (!reply.ok) {
+    const reason = String(data.errors?.[0]?.message || data.error?.message || "").slice(0, 200);
+    console.error("Deriv token rejected:", reply.status, reason);
+    return res.status(400).json({ error: `Deriv rejected the token (${reply.status}). ${reason}` });
+  }
+  const account = [].concat(data.data || [])[0];
+  const accountId = String(account?.account_id || account?.loginid || account?.id || "");
+  if (!accountId) return res.status(400).json({ error: "No Deriv options account found for this token." });
+  const [owner] = await query("select user_id from deriv_connections where deriv_account_id = $1", [accountId]);
+  if (owner && owner.user_id !== user.id) {
+    return res.status(409).json({ error: "This Deriv account is already linked to another BotForge user." });
+  }
+  const [linked] = await query(
+    `insert into deriv_connections (user_id, deriv_account_id, account_type) values ($1, $2, $3)
+     on conflict (user_id) do update set connected = true, updated_at = now()
+     where deriv_connections.deriv_account_id = excluded.deriv_account_id
+     returning user_id`,
+    [user.id, accountId, String(account.account_type || "unknown")]
+  );
+  if (!linked) return res.status(409).json({ error: "Your account is already linked to a different Deriv account." });
+  await query(
+    `insert into deriv_tokens (user_id, access_token_encrypted, expires_at) values ($1, $2, now() + interval '90 days')
+     on conflict (user_id) do update set access_token_encrypted = excluded.access_token_encrypted,
+     expires_at = excluded.expires_at, updated_at = now()`,
+    [user.id, encrypt(token)]
+  );
+  return res.status(200).json({ linked: true, account_id: accountId });
+});
+
+// lib/admin.js
+var isAdmin = (user) => Boolean(process.env.ADMIN_EMAIL) && user.email === process.env.ADMIN_EMAIL.trim().toLowerCase();
+
+// api/domains.js
+var PRICE_CENTS = 500;
+var SUB = /^[a-z0-9][a-z0-9-]{1,28}[a-z0-9]$/;
+var RESERVED = ["www", "api", "app", "admin", "mail", "botforge"];
 async function handler2(req, res) {
+  res.setHeader("Cache-Control", "no-store");
+  const fail = (code, error) => res.status(code).json({ error });
+  try {
+    const user = await getUser(req);
+    if (!user) return fail(401, "Please log in.");
+    const admin = isAdmin(user);
+    if (req.method === "GET") {
+      const [info] = await query("select value from settings where key = $1", ["payment"]);
+      return res.status(200).json({
+        admin,
+        price: PRICE_CENTS,
+        instructions: info?.value || "",
+        mine: await query("select name, status from subdomains where user_id = $1 order by name", [user.id]),
+        pending: admin ? await query(
+          `select d.name, d.code, u.email from subdomains d join users u on u.id = d.user_id
+               where d.status = $1 order by d.name`,
+          ["pending"]
+        ) : []
+      });
+    }
+    if (req.method !== "POST" || !String(req.headers["content-type"]).startsWith("application/json")) {
+      return fail(405, "Method not allowed.");
+    }
+    const body = req.body || {};
+    if (body.buy) {
+      const name = String(body.buy.name || "").trim().toLowerCase();
+      const code = String(body.buy.code || "").trim().toUpperCase();
+      if (!SUB.test(name) || RESERVED.includes(name)) {
+        return fail(400, "Choose 3-30 letters, numbers or hyphens.");
+      }
+      if (!/^[A-Z0-9]{8,30}$/.test(code)) return fail(400, "Enter the payment transaction code.");
+      const [used] = await query("select user_id from sites where subdomain = $1", [name]);
+      if (used && used.user_id !== user.id) return fail(409, "That subdomain is taken.");
+      const [order] = await query(
+        `insert into subdomains (name, user_id, code, price_cents) values ($1, $2, $3, $4)
+         on conflict do nothing returning name`,
+        [name, user.id, code, PRICE_CENTS]
+      );
+      if (!order) return fail(409, "That subdomain or payment code is already used.");
+      return res.status(200).json({ ordered: true });
+    }
+    if (!admin) return fail(403, "Admin only.");
+    if (body.approve) {
+      await query("update subdomains set status = $1 where name = $2", ["active", String(body.approve)]);
+    } else if (body.reject) {
+      await query("delete from subdomains where name = $1 and status = $2", [String(body.reject), "pending"]);
+    } else if (typeof body.instructions === "string") {
+      await query(
+        `insert into settings (key, value) values ($1, $2)
+         on conflict (key) do update set value = excluded.value`,
+        ["payment", body.instructions.slice(0, 300)]
+      );
+    } else {
+      return fail(400, "Nothing to do.");
+    }
+    return res.status(200).json({ saved: true });
+  } catch (error) {
+    console.error(error);
+    return fail(500, "Server error. Please try again.");
+  }
+}
+
+// api/auth/delete.js
+var delete_default = handler("POST", async (req, res) => {
+  const user = await getUser(req);
+  if (!user) return res.status(401).json({ error: "Please log in." });
+  if (req.body?.confirm !== "DELETE") return res.status(400).json({ error: "Type DELETE to confirm." });
+  if (isAdmin(user)) return res.status(403).json({ error: "The owner account cannot be deleted." });
+  const [owed] = await query(
+    `select 1 as owed from commissions c join sites s on s.id = c.site_id
+     where s.user_id = $1 and not c.paid and c.total_cents > 0 limit 1`,
+    [user.id]
+  );
+  if (owed) return res.status(409).json({ error: "You have unpaid earnings. Ask for payment before deleting." });
+  await destroySession(req, res);
+  await query("delete from users where id = $1", [user.id]);
+  return res.status(200).json({ deleted: true });
+});
+
+// api/auth/deriv/start.js
+async function handler3(req, res) {
   try {
     const CLIENT_ID = "34ANBPdRnPmbX9aUifyUs";
     const REDIRECT_URI = `${(process.env.APP_URL || "https://botdforge.vercel.app").replace(/\/+$/, "")}/api/auth/deriv/callback`;
@@ -451,7 +591,7 @@ function clearCookie(name) {
     "Max-Age=0"
   ].join("; ");
 }
-async function handler3(req, res) {
+async function handler4(req, res) {
   try {
     const CLIENT_ID = "34ANBPdRnPmbX9aUifyUs";
     const REDIRECT_URI = `${appUrl()}/api/auth/deriv/callback`;
@@ -878,10 +1018,9 @@ var THEMES = {
 };
 
 // api/sites.js
-var SUB = /^[a-z0-9][a-z0-9-]{1,28}[a-z0-9]$/;
+var SUB2 = /^[a-z0-9][a-z0-9-]{1,28}[a-z0-9]$/;
 var HEX = /^#[0-9a-f]{6}$/i;
 var text = (v, max) => String(v || "").slice(0, max);
-var isAdmin = (user) => Boolean(process.env.ADMIN_EMAIL) && user.email_verified && user.email === process.env.ADMIN_EMAIL.trim().toLowerCase();
 function clean(site) {
   const settings = site.settings || {};
   const theme = Object.hasOwn(THEMES, settings.theme) ? settings.theme : "Midnight Purple";
@@ -903,7 +1042,7 @@ function clean(site) {
     }
   };
 }
-async function handler4(req, res) {
+async function handler5(req, res) {
   res.setHeader("Cache-Control", "no-store");
   const fail = (code, error) => res.status(code).json({ error });
   try {
@@ -950,12 +1089,17 @@ async function handler4(req, res) {
     if (!req.body?.site) return fail(400, "Nothing to save.");
     const site = clean(req.body.site);
     if (!site.id || !site.name) return fail(400, "Enter a site name.");
-    if (!SUB.test(site.subdomain)) return fail(400, "Subdomain: 3-30 letters, numbers or hyphens.");
+    if (!SUB2.test(site.subdomain)) return fail(400, "Subdomain: 3-30 letters, numbers or hyphens.");
     const [taken] = await query(
       "select id from sites where subdomain = $1 and id <> $2",
       [site.subdomain, site.id]
     );
     if (taken) return fail(409, "That subdomain is taken.");
+    const [order] = await query("select user_id, status from subdomains where name = $1", [site.subdomain]);
+    if (order && order.user_id !== user.id) return fail(409, "That subdomain is taken.");
+    if (site.status === "deployed" && !admin && order?.status !== "active") {
+      return fail(402, "Buy this subdomain under Domains before publishing.");
+    }
     const [saved] = await query(
       `insert into sites (id, user_id, subdomain, data) values ($1, $2, $3, $4)
        on conflict (id) do update set subdomain = excluded.subdomain, data = excluded.data
@@ -972,7 +1116,7 @@ async function handler4(req, res) {
 
 // api/site.js
 var esc = (v) => String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-async function handler5(req, res) {
+async function handler6(req, res) {
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   try {
     const [row] = await query("select data from sites where subdomain = $1", [String(req.query.name || "")]);
@@ -993,6 +1137,9 @@ async function handler5(req, res) {
 
 // entry.js
 var routes = {
+  "domains": handler2,
+  "auth/delete": delete_default,
+  "auth/deriv/token": token_default,
   "auth/register": register_default,
   "auth/login": login_default,
   "auth/logout": logout_default,
@@ -1000,16 +1147,16 @@ var routes = {
   "auth/password": password_default,
   "auth/google/start": start_default,
   "auth/google/callback": callback_default,
-  "auth/deriv/start": handler2,
-  "auth/deriv/callback": handler3,
-  "sites": handler4,
-  "site": handler5
+  "auth/deriv/start": handler3,
+  "auth/deriv/callback": handler4,
+  "sites": handler5,
+  "site": handler6
 };
-function handler6(req, res) {
+function handler7(req, res) {
   const route = routes[[].concat(req.query.__path || []).join("/")];
   if (!route) return res.status(404).json({ error: "Not found." });
   return route(req, res);
 }
 export {
-  handler6 as default
+  handler7 as default
 };
