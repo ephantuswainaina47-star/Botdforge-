@@ -6,7 +6,6 @@
 <meta name="theme-color" content="#060A1A">
 <title>BotForge — Deriv Third Party Builder</title>
 
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 
 <style>
 *{
@@ -2014,6 +2013,12 @@ width:100%;
 accent-color:#7C3AED"
 oninput="markupValue.textContent=Number(this.value).toFixed(1)+'%'">
 
+<label style="display:block;margin-top:14px;font-weight:700">Subdomain *</label>
+<input id="subdomain" class="basic-input" placeholder="mysite" autocapitalize="off" maxlength="30">
+<label style="display:block;margin-top:14px;font-weight:700">Theme</label>
+<select id="siteTheme" class="basic-input">
+<option>Midnight Purple</option><option>Emerald</option><option>Sunset</option><option>Ocean</option><option>Dacktheme</option>
+</select>
 <div class="notice">
 A production version should assign the appropriate Deriv application/OAuth configuration on the server. Do not expose secret credentials in this HTML.
 </div>
@@ -2158,24 +2163,20 @@ Request Withdrawal
 <!-- EARNINGS -->
 
 <section id="p-earn" class="page">
-
 <h1>Earnings</h1>
-
 <div class="card">
-
-<b id="earnText">
-0 sites — no earnings yet
-</b>
-
-<p style="
-color:#8B91A8;
-font-size:13px;
-margin-top:8px">
-Earnings should be calculated from verified backend data.
-</p>
-
+<b id="earnText">No commission recorded yet</b>
+<p style="color:#8B91A8;font-size:12px;margin-top:6px">Creators keep 80% of commission. The platform keeps 20%.</p>
+<div id="earnList"></div>
 </div>
-
+<div class="card" id="adminCard" style="display:none">
+<b>Record Deriv commission (admin)</b>
+<input id="comSub" class="basic-input" placeholder="Subdomain">
+<input id="comMonth" class="basic-input" type="month">
+<input id="comAmount" class="basic-input" type="number" step="0.01" placeholder="Total from Deriv (USD)">
+<label style="font-size:12px"><input id="comPaid" type="checkbox"> Creator already paid</label>
+<button type="button" class="btn" onclick="recordCommission()">Save</button>
+</div>
 </section>
 
 
@@ -2309,7 +2310,7 @@ BotForge settings
 color:#8B91A8;
 font-size:13px;
 margin-top:8px">
-Authentication, account, security and application settings are now connected to Supabase Auth.
+Authentication, account, security and application settings are now connected to your BotForge account.
 </p>
 
 <div
@@ -2336,6 +2337,14 @@ word-break:break-all">
 Loading...
 </div>
 
+</div>
+
+<div id="passwordCard" style="margin-top:10px">
+<div style="font-size:11px;color:#6B7280">PASSWORD (for email log in)</div>
+<input id="currentPassword" class="auth-input" type="password" autocomplete="current-password" placeholder="Current password" style="margin-top:5px;font-size:13px">
+<input id="newPassword" class="auth-input" type="password" autocomplete="new-password" placeholder="New password" style="margin-top:5px;font-size:13px">
+<button type="button" class="btn" onclick="setPassword()">Save Password</button>
+<div id="setPasswordMessage" style="margin-top:5px;font-size:11px;color:#A78BFA"></div>
 </div>
 
 <button
@@ -2432,55 +2441,30 @@ aria-label="AI Assistance">
 <script>
 
 /* =========================================================
-   SUPABASE CONNECTION
-   ========================================================= */
-
-const SUPABASE_URL =
-"https://yjqgbqekwyqpvtiikghc.supabase.co";
-
-const SUPABASE_PUBLISHABLE_KEY =
-"sb_publishable_kgUBC364XrvimIABiYDdcQ_K9tzMwaA";
-
-const supabaseClient =
-window.supabase.createClient(
-SUPABASE_URL,
-SUPABASE_PUBLISHABLE_KEY,
-{
-auth:{
-persistSession:true,
-autoRefreshToken:true,
-detectSessionInUrl:true
-}
-});
-
-console.log("BotForge Supabase connected");
-
-
-/* =========================================================
    AUTH STATE
    ========================================================= */
 
 let currentUser=null;
-let currentSession=null;
 let authMode='login';
 
-/*
- * Prevent repeated calls to /api/auth/login when
- * Supabase fires more than one auth event for the
- * same session.
- */
-let backendSessionSyncedToken=null;
+async function api(path,body){
+const response=await fetch(path,body===undefined
+?{credentials:'include'}
+:{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+const data=await response.json().catch(()=>({}));
+if(!response.ok){
+throw new Error(data.error||'Request failed.');
+}
+return data;
+}
 
 
 /* =========================================================
    STORAGE / APP STATE
    ========================================================= */
 
-const STORAGE_KEY='botforge_demo_sites_v1';
 
-let sites=JSON.parse(
-localStorage.getItem(STORAGE_KEY)||'[]'
-);
+let sites=[];
 
 let selectedPlatform='bot';
 let editorSiteId=null;
@@ -2505,157 +2489,6 @@ const editorTabs=[
 'Referral',
 'Social Links'
 ];
-
-
-/* =========================================================
-   BACKEND SESSION SYNC
-   ========================================================= */
-
-/*
- * This connects the Supabase authentication session
- * to the secure BotForge backend session.
- *
- * The Supabase access token is sent to the backend only
- * over HTTPS. The backend then creates the HttpOnly
- * botforge_session cookie.
- *
- * The access token is NOT saved to localStorage by this
- * function.
- */
-
-async function syncBackendSession(session){
-
-if(!session || !session.access_token){
-
-throw new Error(
-'No authentication session was returned.'
-);
-
-}
-
-if(
-backendSessionSyncedToken ===
-session.access_token
-){
-
-return true;
-
-}
-
-const response=
-await fetch(
-'/api/auth/login',
-{
-method:'POST',
-credentials:'include',
-headers:{
-'Content-Type':'application/json'
-},
-body:JSON.stringify({
-
-access_token:
-session.access_token
-
-})
-}
-);
-
-const data=
-await response
-.json()
-.catch(()=>({}));
-
-if(!response.ok){
-
-console.error(
-'BotForge backend authentication error:',
-data
-);
-
-throw new Error(
-data.error||
-'Unable to create BotForge backend session.'
-);
-
-}
-
-backendSessionSyncedToken=
-session.access_token;
-
-console.log(
-'BotForge backend session synchronized.'
-);
-
-return true;
-
-}
-
-
-/*
- * Checks whether a BotForge backend session already exists.
- *
- * If it exists, we do not create another one.
- *
- * If it does not exist, the Supabase session is sent to
- * /api/auth/login to create the secure backend session.
- */
-
-async function ensureBackendSession(session){
-
-if(!session || !session.access_token){
-
-throw new Error(
-'No active authentication session.'
-);
-
-}
-
-try{
-
-const response=
-await fetch(
-'/api/auth/session',
-{
-method:'GET',
-credentials:'include',
-headers:{
-'Accept':'application/json'
-}
-}
-);
-
-if(response.ok){
-
-const data=
-await response
-.json()
-.catch(()=>({}));
-
-if(data.authenticated){
-
-backendSessionSyncedToken=
-session.access_token;
-
-return true;
-
-}
-
-}
-
-}catch(error){
-
-console.warn(
-'Existing backend session check failed. Attempting synchronization.',
-error
-);
-
-}
-
-return await syncBackendSession(
-session
-);
-
-}
 
 
 /* =========================================================
@@ -2792,74 +2625,8 @@ box.classList.add('show');
    GOOGLE AUTH
    ========================================================= */
 
-async function signInWithGoogle(){
-
-const button=
-document.getElementById(
-'googleAuthButton'
-);
-
-try{
-
-showAuthMessage('');
-
-if(button){
-
-button.disabled=true;
-
-}
-
-const {
-data,
-error
-}=
-await supabaseClient.auth.signInWithOAuth({
-
-provider:'google',
-
-options:{
-redirectTo:window.location.origin
-}
-
-});
-
-if(error){
-
-showAuthMessage(
-getFriendlyAuthError(error)
-);
-
-if(button){
-button.disabled=false;
-}
-
-return;
-
-}
-
-/*
- * Google OAuth normally redirects the browser.
- * The session is synchronized by checkAuth() and
- * the SIGNED_IN listener after the redirect.
- */
-
-}catch(error){
-
-console.error(
-'Google authentication error:',
-error
-);
-
-showAuthMessage(
-'Unable to continue with Google.'
-);
-
-if(button){
-button.disabled=false;
-}
-
-}
-
+function signInWithGoogle(){
+window.location.href='/api/auth/google/start';
 }
 
 
@@ -2918,289 +2685,40 @@ try{
 
 if(authMode==='login'){
 
-const {
-data,
-error
-}=
-await supabaseClient.auth.signInWithPassword({
-
-email:email,
-password:password
-
-});
-
-if(error){
-
-showAuthMessage(
-getFriendlyAuthError(error)
-);
-
-button.disabled=false;
-button.textContent='Login to BotForge';
-
-return;
-
-}
-
-if(!data.session){
-
-throw new Error(
-'Login succeeded but no authentication session was returned.'
-);
-
-}
-
-/*
- * NEW:
- * Create/synchronize the secure BotForge backend session.
- */
-await syncBackendSession(
-data.session
-);
-
-await handleSignedInUser(
-data.user,
-data.session
-);
-
-return;
-
-}
-
-
-/* =====================================================
-   SIGNUP
-   ===================================================== */
-
-const name=
-document.getElementById('authName')
-.value
-.trim();
-
-const confirmPassword=
-document.getElementById('authConfirmPassword')
-.value;
-
-const referral=
-document.getElementById('authReferral')
-.value
-.trim();
-
-if(name.length<2){
-
-showAuthMessage(
-'Please enter your full name.'
-);
-
-button.disabled=false;
-button.textContent='Create BotForge Account';
-
-return;
-
-}
-
-if(password.length<8){
-
-showAuthMessage(
-'Password must be at least 8 characters.'
-);
-
-button.disabled=false;
-button.textContent='Create BotForge Account';
-
-return;
-
-}
-
-if(!/[0-9]/.test(password)){
-
-showAuthMessage(
-'Password must contain a number.'
-);
-
-button.disabled=false;
-button.textContent='Create BotForge Account';
-
-return;
-
-}
-
-if(!/[A-Z]/.test(password)){
-
-showAuthMessage(
-'Password must contain an uppercase letter.'
-);
-
-button.disabled=false;
-button.textContent='Create BotForge Account';
-
-return;
-
-}
-
-if(password!==confirmPassword){
-
-showAuthMessage(
-'Passwords do not match.'
-);
-
-button.disabled=false;
-button.textContent='Create BotForge Account';
-
-return;
-
-}
-
-const {
-data,
-error
-}=
-await supabaseClient.auth.signUp({
-
-email:email,
-
-password:password,
-
-options:{
-
-emailRedirectTo:
-window.location.origin,
-
-data:{
-
-full_name:name||null,
-
-referral_code:
-referral||null
-
-}
-
-}
-
-});
-
-if(error){
-
-showAuthMessage(
-getFriendlyAuthError(error)
-);
-
-button.disabled=false;
-button.textContent='Create BotForge Account';
-
-return;
-
-}
-
-
-/*
- * If email confirmation is disabled in Supabase,
- * Supabase returns a session immediately.
- *
- * In that case we also create the BotForge backend
- * session immediately.
- */
-
-if(data.session){
-
-await syncBackendSession(
-data.session
-);
-
-await handleSignedInUser(
-data.user,
-data.session
-);
+await api('/api/auth/login',{email,password});
 
 }else{
 
-/*
- * If email confirmation is enabled,
- * there is no valid access token yet.
- *
- * Backend session will be created after the user
- * confirms the email and logs in.
- */
+const name=document.getElementById('authName').value.trim();
+const confirmPassword=document.getElementById('authConfirmPassword').value;
+const referral=document.getElementById('authReferral').value.trim();
 
-showAuthMessage(
-'Account created successfully. Please check your email and confirm your account before logging in.'
-);
+if(password.length<8||!/[0-9]/.test(password)||!/[A-Z]/.test(password)){
+showAuthMessage('Password needs 8+ characters, a number and an uppercase letter.');
+return;
+}
 
-button.disabled=false;
-button.textContent='Create BotForge Account';
+if(password!==confirmPassword){
+showAuthMessage('Passwords do not match.');
+return;
+}
+
+await api('/api/auth/register',{email,password,name,referral});
 
 }
+
+await checkAuth();
 
 }catch(error){
 
-console.error(
-'BotForge authentication error:',
-error
-);
+showAuthMessage(error.message||'Authentication failed. Please try again.');
 
-showAuthMessage(
-error.message||
-'Authentication failed. Please try again.'
-);
+}finally{
 
 button.disabled=false;
-
-button.textContent=
-authMode==='login'
-?'Login to BotForge'
-:'Create BotForge Account';
+button.textContent=authMode==='login'?'Login to BotForge':'Create Account';
 
 }
-
-}
-
-
-/* =========================================================
-   FRIENDLY AUTH ERRORS
-   ========================================================= */
-
-function getFriendlyAuthError(error){
-
-const msg=
-String(error?.message||error||'');
-
-if(
-msg.toLowerCase()
-.includes('invalid login credentials')
-){
-
-return 'Incorrect email or password.';
-
-}
-
-if(
-msg.toLowerCase()
-.includes('email not confirmed')
-){
-
-return 'Please confirm your email before logging in.';
-
-}
-
-if(
-msg.toLowerCase()
-.includes('user already registered')
-){
-
-return 'This email is already registered. Try logging in instead.';
-
-}
-
-if(
-msg.toLowerCase()
-.includes('password')
-){
-
-return msg;
-
-}
-
-return msg||'Authentication failed.';
 
 }
 
@@ -3210,90 +2728,17 @@ return msg||'Authentication failed.';
    ========================================================= */
 
 async function checkAuth(){
-
 try{
-
-const {
-data,
-error
-}=
-await supabaseClient.auth.getSession();
-
-if(error){
-
-console.error(
-'Session error:',
-error
-);
-
-showAuth();
-
-return;
-
-}
-
-if(data.session){
-
-currentSession=data.session;
-currentUser=data.session.user;
-
-/*
- * NEW:
- * Make sure the secure backend session exists too.
- *
- * This is important after:
- * - normal login
- * - Google login
- * - browser refresh
- * - returning from OAuth
- */
-
-try{
-
-await ensureBackendSession(
-data.session
-);
-
-}catch(backendError){
-
-console.error(
-'Backend session synchronization failed:',
-backendError
-);
-
-showAuthMessage(
-backendError.message||
-'Unable to connect your account to the BotForge backend.'
-);
-
-showAuth();
-
-return;
-
-}
-
-await handleSignedInUser(
-currentUser,
-currentSession
-);
-
+const data=await api('/api/auth/session');
+if(data.authenticated){
+handleSignedInUser(data.user);
 }else{
-
 showAuth();
-
 }
-
 }catch(error){
-
-console.error(
-'Authentication check failed:',
-error
-);
-
 showAuth();
-
+showAuthMessage(error.message);
 }
-
 }
 
 
@@ -3302,12 +2747,10 @@ showAuth();
    ========================================================= */
 
 async function handleSignedInUser(
-user,
-session
+user
 ){
 
 currentUser=user;
-currentSession=session;
 
 document.getElementById(
 'loadingScreen'
@@ -3326,7 +2769,7 @@ document.getElementById(
 ).classList.remove('hidden');
 
 const email=
-user.email||'Unknown account';
+user.email||user.full_name||'Unknown account';
 
 const emailEl=
 document.getElementById(
@@ -3346,63 +2789,12 @@ if(settingsEmail){
 settingsEmail.textContent=email;
 }
 
-await ensureProfile(user);
+const currentField=document.getElementById('currentPassword');
+currentField.style.display=user.has_password?'':'none';
 
-renderDashboard();
+document.getElementById('passwordCard').style.display=user.email?'':'none';
 
-}
-
-
-/* =========================================================
-   ENSURE PROFILE
-   ========================================================= */
-
-async function ensureProfile(user){
-
-if(!user||!user.id){
-return;
-}
-
-try{
-
-const {
-data,
-error
-}=
-await supabaseClient
-.from('profiles')
-.select('id,email,full_name,role')
-.eq('id',user.id)
-.maybeSingle();
-
-if(error){
-
-console.warn(
-'Profile lookup:',
-error.message
-);
-
-return;
-
-}
-
-if(data){
-
-console.log(
-'BotForge profile loaded:',
-data
-);
-
-}
-
-}catch(error){
-
-console.warn(
-'Profile check failed:',
-error
-);
-
-}
+await loadSites();
 
 }
 
@@ -3436,32 +2828,29 @@ document.getElementById(
    LOGOUT
    ========================================================= */
 
+async function setPassword(){
+const input=document.getElementById('newPassword');
+const current=document.getElementById('currentPassword');
+const message=document.getElementById('setPasswordMessage');
+try{
+await api('/api/auth/password',{password:input.value,current:current.value});
+input.value='';
+current.value='';
+current.style.display='';
+message.textContent='Password saved.';
+}catch(error){
+message.textContent=error.message;
+}
+}
+
 async function logout(){
 
 try{
 
-const {
-error
-}=
-await supabaseClient.auth.signOut();
-
-if(error){
-
-toast(
-'Logout failed: '+error.message
-);
-
-return;
-
-}
+await api('/api/auth/logout',{});
 
 currentUser=null;
-currentSession=null;
-
-/*
- * Force the next login to synchronize again.
- */
-backendSessionSyncedToken=null;
+sites=[];
 
 closeSide();
 
@@ -3498,94 +2887,6 @@ toast(
 }
 
 }
-
-
-/* =========================================================
-   AUTH STATE LISTENER
-   ========================================================= */
-
-supabaseClient.auth.onAuthStateChange(
-(event,session)=>{
-
-console.log(
-'BotForge auth event:',
-event
-);
-
-if(event==='SIGNED_IN' && session){
-
-currentSession=session;
-currentUser=session.user;
-
-/*
- * Do not perform heavy asynchronous work directly
- * inside the Supabase auth callback.
- *
- * A short timeout allows Supabase to finish its own
- * internal auth processing first.
- */
-
-setTimeout(
-async()=>{
-
-try{
-
-await ensureBackendSession(
-session
-);
-
-await handleSignedInUser(
-session.user,
-session
-);
-
-}catch(error){
-
-console.error(
-'Backend session sync from auth event failed:',
-error
-);
-
-showAuthMessage(
-error.message||
-'Unable to connect your account to BotForge.'
-);
-
-showAuth();
-
-}
-
-},
-0
-);
-
-}
-
-if(event==='SIGNED_OUT'){
-
-currentSession=null;
-currentUser=null;
-backendSessionSyncedToken=null;
-
-showAuth();
-
-}
-
-if(event==='TOKEN_REFRESHED' && session){
-
-currentSession=session;
-currentUser=session.user;
-
-/*
- * The existing HttpOnly backend session normally remains
- * valid independently. We do not create a new backend
- * session for every token refresh.
- */
-
-}
-
-}
-);
 
 
 /* =========================================================
@@ -3688,48 +2989,7 @@ document.getElementById(
    ========================================================= */
 
 async function signInWithDeriv(){
-
-try{
-
-const response=
-await fetch(
-'/api/auth/deriv/start',
-{
-method:'GET',
-credentials:'include'
-}
-);
-
-if(response.redirected){
-
-window.location.href=
-response.url;
-
-return;
-
-}
-
-if(!response.ok){
-
-throw new Error(
-'Unable to start Deriv authentication.'
-);
-
-}
-
-}catch(error){
-
-console.error(
-'Deriv OAuth error:',
-error
-);
-
-showDerivAuthMessage(
-'Unable to start Deriv authentication.'
-);
-
-}
-
+window.location.href='/api/auth/deriv/start';
 }
 
 
@@ -3867,17 +3127,56 @@ box.textContent=message;
    APP NAVIGATION
    ========================================================= */
 
-function saveSites(){
-
-localStorage.setItem(
-STORAGE_KEY,
-JSON.stringify(sites)
-);
-
-renderDashboard();
-
+async function saveSite(site){
+try{
+await api('/api/sites',{site});
+return true;
+}catch(error){
+toast(error.message);
+return false;
+}
 }
 
+function saveSites(){
+const site=sites.find(x=>x.id===editorSiteId);
+if(site)saveSite(site);
+renderDashboard();
+}
+
+async function loadSites(){
+try{
+const data=await api('/api/sites');
+sites=data.sites;
+renderDashboard();
+renderEarnings(data);
+}catch(error){
+toast(error.message);
+}
+}
+
+function renderEarnings(data){
+const money=c=>'$'+(c/100).toFixed(2);
+const mine=data.earnings;
+const sum=key=>mine.reduce((a,e)=>a+e[key],0);
+document.getElementById('earnText').textContent=mine.length
+?(data.admin?'Your 20%: '+money(sum('platform'))+' · Creators 80%: '+money(sum('creator')):'Your 80%: '+money(sum('creator')))
+:'No commission recorded yet';
+document.getElementById('earnList').innerHTML=mine.map(e=>
+'<div style="margin-top:8px;font-size:12px">'+esc(e.month)+' · '+esc(e.subdomain)+' · total '+money(e.total)+' · creator '+money(e.creator)+' · platform '+money(e.platform)+' · '+(e.paid?'Paid':'Not paid')+'</div>'
+).join('');
+document.getElementById('adminCard').style.display=data.admin?'':'none';
+}
+
+async function recordCommission(){
+const value=id=>document.getElementById(id).value.trim();
+try{
+await api('/api/sites',{commission:{subdomain:value('comSub'),month:value('comMonth'),amount:value('comAmount'),paid:document.getElementById('comPaid').checked}});
+await loadSites();
+toast('Commission saved');
+}catch(error){
+toast(error.message);
+}
+}
 
 function openSide(){
 
@@ -4028,15 +3327,9 @@ return;
 
 try{
 
-const {
-data,
-error
-}=
-await supabaseClient
-.from('ai_access')
-.select('unlocked')
-.eq('user_id',currentUser.id)
-.maybeSingle();
+const session=await api('/api/auth/session');
+const data={unlocked:session.ai_unlocked};
+const error=null;
 
 if(error){
 
@@ -4173,6 +3466,9 @@ name:name,
 domain:
 domain||'not-connected',
 
+subdomain:
+document.getElementById('subdomain').value.trim().toLowerCase(),
+
 title:title,
 
 platform:
@@ -4190,11 +3486,7 @@ new Date().toISOString(),
 
 settings:{
 
-theme:'Midnight Purple',
-
-primary:'#7C3AED',
-
-secondary:'#6366F1',
+theme:document.getElementById('siteTheme').value,
 
 loader:true,
 
@@ -4206,17 +3498,14 @@ analysisTool:true
 
 };
 
+saveSite(site).then(saved=>{
+if(!saved)return;
 sites.push(site);
-
-saveSites();
-
 editorSiteId=site.id;
-
+renderDashboard();
 go('sites');
-
-toast(
-'Site created and saved as a draft'
-);
+toast('Site created and saved as a draft');
+});
 
 }
 
@@ -4416,20 +3705,7 @@ ${esc(s.domain)}
 
 }
 
-const earnText=
-document.getElementById(
-'earnText'
-);
 
-if(earnText){
-
-earnText.textContent=
-sites.length+
-' site'+
-(sites.length===1?'':'s')+
-' — earnings require backend data';
-
-}
 
 }
 
@@ -5029,11 +4305,11 @@ if(!s)return;
 
 s.status='deployed';
 
-saveSites();
-
-toast(
-'Site marked as deployed. Connect a deployment provider in the backend for real publishing.'
-);
+saveSite(s).then(saved=>{
+if(!saved){s.status='draft';return;}
+renderDashboard();
+toast('Published at '+location.host+'/s/'+s.subdomain);
+});
 
 }
 
@@ -5202,6 +4478,13 @@ checkAuth();
 
 }
 );
+
+
+const authError=new URLSearchParams(location.search).get('auth_error');
+if(authError){
+showAuthMessage(authError==='google_not_set_up'?'Google login is not set up yet.':'Unable to continue with Google.');
+history.replaceState(null,'','/');
+}
 
 </script>
 
