@@ -1,6 +1,16 @@
 {
   "rewrites": [
-    { "source": "/api/:path*", "destination": "/api/index?__path=:path*" },
-    { "source": "/s/:name", "destination": "/api/index?__path=site&name=:name" }
+    {
+      "source": "/api/:path*",
+      "destination": "/api/index?__path=:path*"
+    },
+    {
+      "source": "/s/:name",
+      "destination": "/api/index?__path=site&name=:name"
+    },
+    {
+      "source": "/home",
+      "destination": "/api/index?__path=site"
+    }
   ]
 }
