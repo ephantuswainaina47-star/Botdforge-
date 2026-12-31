@@ -58,7 +58,10 @@ var pool;
 var ready;
 async function query(text2, params) {
   if (!pool) {
-    const url = process.env.DATABASE_URL || process.env.POSTGRES_URL;
+    const env = process.env;
+    // Vercel may add a prefix such as ABC_DATABASE_URL.
+    const url = env.DATABASE_URL || env.POSTGRES_URL ||
+      env[Object.keys(env).find(k => k.endsWith("_DATABASE_URL")) || ""];
     if (!url) throw new Error("DATABASE_URL is missing from Vercel.");
     pool = new pg.Pool({ connectionString: url, max: 3 });
   }
