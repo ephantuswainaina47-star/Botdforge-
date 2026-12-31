@@ -62,6 +62,17 @@ create table if not exists settings (
   key text primary key,
   value text not null
 );
+create table if not exists domain_orders (
+  domain text primary key,
+  user_id uuid not null references users(id) on delete cascade,
+  site text not null,
+  code text not null unique,
+  price_cents int not null,
+  cost_cents int not null,
+  status text not null default 'pending',
+  order_id text,
+  note text not null default ''
+);
 `;
 
 // lib/db.js
@@ -69,8 +80,8 @@ var pool;
 var ready;
 async function query(text2, params) {
   if (!pool) {
-    const env = process.env;
-    const url = env.DATABASE_URL || env.POSTGRES_URL || env[Object.keys(env).find((k) => k.endsWith("_DATABASE_URL")) || ""];
+    const env3 = process.env;
+    const url = env3.DATABASE_URL || env3.POSTGRES_URL || env3[Object.keys(env3).find((k) => k.endsWith("_DATABASE_URL")) || ""];
     if (!url) throw new Error("DATABASE_URL is missing from Vercel.");
     pool = new pg.Pool({ connectionString: url, max: 3 });
   }
@@ -390,10 +401,82 @@ var token_default = handler("POST", async (req, res) => {
 // lib/admin.js
 var isAdmin = (user) => Boolean(process.env.ADMIN_EMAIL) && user.email === process.env.ADMIN_EMAIL.trim().toLowerCase();
 
+// lib/mpesa.js
+var env = process.env;
+var base = () => env.MPESA_ENV === "live" ? "https://api.safaricom.co.ke" : "https://sandbox.safaricom.co.ke";
+var stkReady = () => ["MPESA_CONSUMER_KEY", "MPESA_CONSUMER_SECRET", "MPESA_SHORTCODE", "MPESA_PASSKEY"].every((k) => env[k]);
+var kesPrice = () => Math.round(Number(env.KES_PRICE)) || 650;
+function cleanPhone(value) {
+  const m = String(value || "").replace(/[\s-]/g, "").match(/^(?:\+?254|0)?([17]\d{8})$/);
+  return m ? "254" + m[1] : null;
+}
+async function call(path, body) {
+  const auth = Buffer.from(env.MPESA_CONSUMER_KEY + ":" + env.MPESA_CONSUMER_SECRET).toString("base64");
+  const login = await fetch(base() + "/oauth/v1/generate?grant_type=client_credentials", {
+    headers: { Authorization: "Basic " + auth }
+  });
+  const { access_token } = await login.json();
+  if (!access_token) throw new Error("M-Pesa login failed.");
+  const timestamp = new Date(Date.now() + 3 * 36e5).toISOString().replace(/\D/g, "").slice(0, 14);
+  const password = Buffer.from(env.MPESA_SHORTCODE + env.MPESA_PASSKEY + timestamp).toString("base64");
+  const response = await fetch(base() + path, {
+    method: "POST",
+    headers: { Authorization: "Bearer " + access_token, "Content-Type": "application/json" },
+    body: JSON.stringify({ BusinessShortCode: env.MPESA_SHORTCODE, Password: password, Timestamp: timestamp, ...body })
+  });
+  return response.json();
+}
+async function stkPush(phone, reference, callbackUrl, amount = kesPrice()) {
+  const data = await call("/mpesa/stkpush/v1/processrequest", {
+    TransactionType: env.MPESA_TILL ? "CustomerBuyGoodsOnline" : "CustomerPayBillOnline",
+    Amount: amount,
+    PartyA: phone,
+    PartyB: env.MPESA_TILL || env.MPESA_SHORTCODE,
+    PhoneNumber: phone,
+    CallBackURL: callbackUrl,
+    AccountReference: reference.slice(0, 12),
+    TransactionDesc: "Domain"
+  });
+  if (data.ResponseCode !== "0") throw new Error(data.errorMessage || "M-Pesa request failed.");
+  return data.CheckoutRequestID;
+}
+async function stkStatus(id) {
+  const data = await call("/mpesa/stkpushquery/v1/query", { CheckoutRequestID: id });
+  const code = data.ResultCode === void 0 ? null : String(data.ResultCode);
+  if (code === "0") return "active";
+  return code === null || code === "4999" ? "waiting" : "failed";
+}
+
 // api/domains.js
 var PRICE_CENTS = 500;
 var SUB = /^[a-z0-9][a-z0-9-]{1,28}[a-z0-9]$/;
 var RESERVED = ["www", "api", "app", "admin", "mail", "botforge"];
+var valid = (name) => SUB.test(name) && !RESERVED.includes(name);
+async function settle(name) {
+  const [order] = await query("select user_id, code, status from subdomains where name = $1", [name]);
+  if (!order) return null;
+  if (order.status !== "pending" || !order.code.startsWith("STK:") || order.code.startsWith("STK:NEW")) return order;
+  let result = "waiting";
+  try {
+    result = await stkStatus(order.code.slice(4));
+  } catch (error) {
+    console.error(error);
+  }
+  if (result === "active") {
+    await query("update subdomains set status = $1 where name = $2 and code = $3", ["active", name, order.code]);
+    return { ...order, status: "active" };
+  }
+  if (result === "failed") {
+    await query("delete from subdomains where name = $1 and code = $2 and status = $3", [name, order.code, "pending"]);
+    return null;
+  }
+  return order;
+}
+async function free(name, user) {
+  const [site] = await query("select user_id from sites where subdomain = $1", [name]);
+  if (site && site.user_id !== user.id) return false;
+  return !await settle(name);
+}
 async function handler2(req, res) {
   res.setHeader("Cache-Control", "no-store");
   const fail = (code, error) => res.status(code).json({ error });
@@ -401,7 +484,33 @@ async function handler2(req, res) {
     const user = await getUser(req);
     if (!user) return fail(401, "Please log in.");
     const admin = isAdmin(user);
+    if (req.method === "GET" && req.query.check !== void 0) {
+      const name = String(req.query.check).trim().toLowerCase();
+      if (!valid(name)) return fail(400, "Choose 3-30 letters, numbers or hyphens.");
+      const available = await free(name, user);
+      const others = [];
+      for (const end of ["fx", "trader", "pro", "hub"]) {
+        const other = name.slice(0, 24) + end;
+        if (others.length < 2 && await free(other, user)) others.push(other);
+      }
+      const [info] = await query("select value from settings where key = $1", ["payment"]);
+      return res.status(200).json({
+        name,
+        available,
+        others,
+        price: PRICE_CENTS,
+        kes: kesPrice(),
+        stk: Boolean(stkReady()),
+        instructions: info?.value || ""
+      });
+    }
+    if (req.method === "GET" && req.query.status !== void 0) {
+      const order = await settle(String(req.query.status));
+      return res.status(200).json({ status: order && order.user_id === user.id ? order.status === "active" ? "active" : "waiting" : "failed" });
+    }
     if (req.method === "GET") {
+      const waiting = await query("select name from subdomains where user_id = $1 and status = $2", [user.id, "pending"]);
+      for (const row of waiting) await settle(row.name);
       const [info] = await query("select value from settings where key = $1", ["payment"]);
       return res.status(200).json({
         admin,
@@ -419,6 +528,30 @@ async function handler2(req, res) {
       return fail(405, "Method not allowed.");
     }
     const body = req.body || {};
+    if (body.pay) {
+      const name = String(body.pay.name || "").trim().toLowerCase();
+      const phone = cleanPhone(body.pay.phone);
+      if (!stkReady()) return fail(503, "M-Pesa prompts are not set up yet.");
+      if (!valid(name)) return fail(400, "Choose 3-30 letters, numbers or hyphens.");
+      if (!phone) return fail(400, "Enter a Safaricom number, e.g. 0712 345 678.");
+      if (!await free(name, user)) return fail(409, "That subdomain is taken or still being paid for.");
+      const temp = "STK:NEW:" + crypto.randomUUID();
+      const [held] = await query(
+        `insert into subdomains (name, user_id, code, price_cents) values ($1, $2, $3, $4)
+         on conflict do nothing returning name`,
+        [name, user.id, temp, PRICE_CENTS]
+      );
+      if (!held) return fail(409, "That subdomain is taken.");
+      try {
+        const id = await stkPush(phone, name, appUrl() + "/api/pay/callback");
+        await query("update subdomains set code = $1 where name = $2", ["STK:" + id, name]);
+      } catch (error) {
+        console.error(error);
+        await query("delete from subdomains where name = $1 and code = $2", [name, temp]);
+        return fail(502, "Could not send the M-Pesa prompt. Try again.");
+      }
+      return res.status(200).json({ sent: true });
+    }
     if (body.buy) {
       const name = String(body.buy.name || "").trim().toLowerCase();
       const code = String(body.buy.code || "").trim().toUpperCase();
@@ -474,8 +607,264 @@ var delete_default = handler("POST", async (req, res) => {
   return res.status(200).json({ deleted: true });
 });
 
+// api/pay/callback.js
+function handler3(req, res) {
+  return res.status(200).json({ ResultCode: 0, ResultDesc: "Accepted" });
+}
+
+// lib/registrar.js
+var env2 = process.env;
+async function call2(path, body) {
+  const url = new URL("https://api.vercel.com" + path);
+  if (env2.VERCEL_TEAM_ID) url.searchParams.set("teamId", env2.VERCEL_TEAM_ID);
+  const headers = { "Content-Type": "application/json" };
+  if (env2.VERCEL_TOKEN) headers.Authorization = "Bearer " + env2.VERCEL_TOKEN;
+  const response = await fetch(url, body ? { method: "POST", headers, body: JSON.stringify(body) } : { headers });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(data.error?.message || data.message || "Registrar request failed.");
+    error.status = response.status;
+    error.code = data.error?.code || data.code;
+    throw error;
+  }
+  return data;
+}
+var canBuy = () => Boolean(env2.VERCEL_TOKEN && env2.VERCEL_PROJECT_ID);
+var maxUsd = () => Number(env2.DOMAIN_MAX_USD) || 15;
+async function quote(domain) {
+  try {
+    const name = encodeURIComponent(domain);
+    const { available } = await call2(`/v1/registrar/domains/${name}/availability`);
+    if (!available) return null;
+    const price = await call2(`/v1/registrar/domains/${name}/price`);
+    const cost = Number(price.purchasePrice);
+    if (!(cost > 0) || cost > maxUsd() || price.years !== 1) return null;
+    const markup = env2.DOMAIN_MARKUP === void 0 ? 2 : Number(env2.DOMAIN_MARKUP) || 0;
+    const cents = Math.round((cost + markup) * 100);
+    return {
+      domain,
+      cost,
+      cents,
+      renewal: Number(price.renewalPrice),
+      kes: Math.ceil(cents / 100 * (Number(env2.KES_RATE) || 130))
+    };
+  } catch (error) {
+    if (error.status === 400) return null;
+    throw error;
+  }
+}
+var currentCost = async (domain) => Number((await call2(`/v1/registrar/domains/${encodeURIComponent(domain)}/price`)).purchasePrice);
+var buyDomain = (domain, price, contact) => call2(`/v1/registrar/domains/${encodeURIComponent(domain)}/buy`, {
+  autoRenew: false,
+  years: 1,
+  expectedPrice: price,
+  contactInformation: contact
+});
+var getOrder = (id) => call2(`/v1/registrar/orders/${encodeURIComponent(id)}`);
+async function attachDomain(domain) {
+  const project = encodeURIComponent(env2.VERCEL_PROJECT_ID);
+  try {
+    await call2(`/v10/projects/${project}/domains`, { name: domain });
+  } catch (error) {
+    await call2(`/v9/projects/${project}/domains/${encodeURIComponent(domain)}`).catch(() => {
+      throw error;
+    });
+  }
+}
+
+// api/realdomains.js
+var DOMAIN = /^[a-z0-9][a-z0-9-]{1,40}[a-z0-9]\.[a-z]{2,10}$/;
+var SITE = /^[a-z0-9][a-z0-9-]{1,28}[a-z0-9]$/;
+var ENDINGS = ["com", "site", "xyz", "online"];
+var CONTACT = ["firstName", "lastName", "email", "phone", "address1", "city", "state", "zip", "country"];
+var get = async (domain) => (await query("select * from domain_orders where domain = $1", [domain]))[0];
+var set = (domain, status, note = "") => query("update domain_orders set status = $1, note = $2 where domain = $3", [status, note.slice(0, 200), domain]);
+var setting = async (key) => (await query("select value from settings where key = $1", [key]))[0]?.value || "";
+async function fulfill(domain) {
+  const [order] = await query(
+    "update domain_orders set status = 'buying' where domain = $1 and status = 'paid' returning *",
+    [domain]
+  );
+  if (!order) return;
+  const saved = await setting("registrant");
+  if (!canBuy() || !saved) return set(domain, "paid", "Add VERCEL_TOKEN and the domain owner details, then tap Buy.");
+  let price;
+  try {
+    price = await currentCost(domain);
+  } catch (error) {
+    return set(domain, "paid", error.message);
+  }
+  if (Math.round(price * 100) > order.cost_cents) return set(domain, "paid", "The registrar price went up.");
+  try {
+    const { orderId } = await buyDomain(domain, price, JSON.parse(saved));
+    await query(
+      "update domain_orders set status = 'ordered', order_id = $1, note = '' where domain = $2",
+      [orderId, domain]
+    );
+  } catch (error) {
+    console.error(error);
+    return set(domain, error.status >= 400 && error.status < 500 ? "paid" : "check", error.message);
+  }
+  await confirm(domain);
+}
+async function confirm(domain) {
+  const order = await get(domain);
+  if (order?.status !== "ordered") return;
+  try {
+    const result = await getOrder(order.order_id);
+    if (result.status === "failed") return set(domain, "paid", "The registrar order failed.");
+    if (result.status !== "completed") return;
+    await attachDomain(domain);
+    await set(domain, "active");
+  } catch (error) {
+    console.error(error);
+  }
+}
+async function settle2(domain) {
+  let order = await get(domain);
+  if (!order) return null;
+  if (order.status === "pending" && order.code.startsWith("STK:") && !order.code.startsWith("STK:NEW")) {
+    let result = "waiting";
+    try {
+      result = await stkStatus(order.code.slice(4));
+    } catch (error) {
+      console.error(error);
+    }
+    if (result === "failed") {
+      await query("delete from domain_orders where domain = $1 and code = $2 and status = 'pending'", [domain, order.code]);
+      return null;
+    }
+    if (result === "active") {
+      await query("update domain_orders set status = 'paid' where domain = $1 and status = 'pending'", [domain]);
+      await fulfill(domain);
+    }
+  }
+  await confirm(domain);
+  return get(domain);
+}
+async function handler4(req, res) {
+  res.setHeader("Cache-Control", "no-store");
+  const fail = (code, error) => res.status(code).json({ error });
+  try {
+    const user = await getUser(req);
+    if (!user) return fail(401, "Please log in.");
+    const admin = isAdmin(user);
+    if (req.method === "GET" && req.query.check !== void 0) {
+      const domain = String(req.query.check).trim().toLowerCase();
+      if (!DOMAIN.test(domain)) return fail(400, "Enter a domain like yourbrand.com");
+      const label = domain.slice(0, domain.indexOf("."));
+      const offer = async (d) => await settle2(d) ? null : quote(d);
+      const main = await offer(domain);
+      const others = (await Promise.all(
+        ENDINGS.map((e) => `${label}.${e}`).filter((d) => d !== domain).map((d) => offer(d).catch(() => null))
+      )).filter(Boolean);
+      return res.status(200).json({
+        domain,
+        available: Boolean(main),
+        ...main,
+        others,
+        stk: Boolean(stkReady()),
+        instructions: await setting("payment")
+      });
+    }
+    if (req.method === "GET" && req.query.status !== void 0) {
+      const order2 = await settle2(String(req.query.status));
+      const mine = order2 && order2.user_id === user.id;
+      return res.status(200).json({ status: mine ? order2.status === "pending" ? "waiting" : order2.status : "failed" });
+    }
+    if (req.method === "GET") {
+      const open = await query(
+        "select domain from domain_orders where user_id = $1 and status in ('pending','ordered')",
+        [user.id]
+      );
+      for (const row of open) await settle2(row.domain);
+      return res.status(200).json({
+        admin,
+        ready: canBuy(),
+        mine: await query("select domain, site, status from domain_orders where user_id = $1 order by domain", [user.id]),
+        orders: admin ? await query(
+          `select d.domain, d.status, d.note, d.code, u.email from domain_orders d join users u on u.id = d.user_id
+           where d.status <> 'active' order by d.domain`
+        ) : [],
+        registrant: admin ? JSON.parse(await setting("registrant") || "{}") : {}
+      });
+    }
+    if (req.method !== "POST" || !String(req.headers["content-type"]).startsWith("application/json")) {
+      return fail(405, "Method not allowed.");
+    }
+    const body = req.body || {};
+    const order = body.order;
+    if (order) {
+      const domain = String(order.domain || "").trim().toLowerCase();
+      const site = String(order.site || "").trim().toLowerCase();
+      if (!DOMAIN.test(domain)) return fail(400, "Enter a domain like yourbrand.com");
+      if (!SITE.test(site)) return fail(400, "Site name: 3-30 letters, numbers or hyphens.");
+      let phone, code;
+      if (order.phone !== void 0) {
+        if (!stkReady()) return fail(503, "M-Pesa prompts are not set up yet.");
+        phone = cleanPhone(order.phone);
+        if (!phone) return fail(400, "Enter a Safaricom number, e.g. 0712 345 678.");
+        code = "STK:NEW:" + crypto.randomUUID();
+      } else {
+        code = String(order.code || "").trim().toUpperCase();
+        if (!/^[A-Z0-9]{8,30}$/.test(code)) return fail(400, "Enter the payment transaction code.");
+      }
+      if (await settle2(domain)) return fail(409, "That domain is already ordered.");
+      const price = await quote(domain);
+      if (!price) return fail(409, "That domain is not available.");
+      const [held] = await query(
+        `insert into domain_orders (domain, user_id, site, code, price_cents, cost_cents)
+         values ($1, $2, $3, $4, $5, $6) on conflict do nothing returning domain`,
+        [domain, user.id, site, code, price.cents, Math.round(price.cost * 100)]
+      );
+      if (!held) return fail(409, "That domain or payment code is already used.");
+      if (phone) {
+        try {
+          const id = await stkPush(phone, domain, appUrl() + "/api/pay/callback", price.kes);
+          await query("update domain_orders set code = $1 where domain = $2", ["STK:" + id, domain]);
+        } catch (error) {
+          console.error(error);
+          await query("delete from domain_orders where domain = $1 and code = $2", [domain, code]);
+          return fail(502, "Could not send the M-Pesa prompt. Try again.");
+        }
+      }
+      return res.status(200).json({ ordered: true });
+    }
+    if (!admin) return fail(403, "Admin only.");
+    if (body.approve) {
+      const domain = String(body.approve);
+      await query("update domain_orders set status = 'paid' where domain = $1 and status = 'pending'", [domain]);
+      await fulfill(domain);
+    } else if (body.retry) {
+      const domain = String(body.retry);
+      await query("update domain_orders set status = 'paid' where domain = $1 and status in ('check','buying')", [domain]);
+      await fulfill(domain);
+    } else if (body.reject) {
+      await query("delete from domain_orders where domain = $1 and status in ('pending','paid')", [String(body.reject)]);
+    } else if (body.registrant) {
+      const contact = {};
+      for (const key of CONTACT) contact[key] = String(body.registrant[key] || "").trim().slice(0, 100);
+      contact.country = contact.country.toUpperCase();
+      if (CONTACT.some((key) => !contact[key])) return fail(400, "Fill in every owner detail.");
+      if (!/^\+\d{10,15}$/.test(contact.phone)) return fail(400, "Phone must look like +254712345678.");
+      if (!/^[A-Z]{2}$/.test(contact.country)) return fail(400, "Country is two letters, e.g. KE.");
+      await query(
+        `insert into settings (key, value) values ('registrant', $1)
+         on conflict (key) do update set value = excluded.value`,
+        [JSON.stringify(contact)]
+      );
+    } else {
+      return fail(400, "Nothing to do.");
+    }
+    return res.status(200).json({ saved: true });
+  } catch (error) {
+    console.error(error);
+    return fail(500, "Server error. Please try again.");
+  }
+}
+
 // api/auth/deriv/start.js
-async function handler3(req, res) {
+async function handler5(req, res) {
   try {
     const CLIENT_ID = "34ANBPdRnPmbX9aUifyUs";
     const REDIRECT_URI = `${(process.env.APP_URL || "https://botdforge.vercel.app").replace(/\/+$/, "")}/api/auth/deriv/callback`;
@@ -591,7 +980,7 @@ function clearCookie(name) {
     "Max-Age=0"
   ].join("; ");
 }
-async function handler4(req, res) {
+async function handler6(req, res) {
   try {
     const CLIENT_ID = "34ANBPdRnPmbX9aUifyUs";
     const REDIRECT_URI = `${appUrl()}/api/auth/deriv/callback`;
@@ -1042,7 +1431,7 @@ function clean(site) {
     }
   };
 }
-async function handler5(req, res) {
+async function handler7(req, res) {
   res.setHeader("Cache-Control", "no-store");
   const fail = (code, error) => res.status(code).json({ error });
   try {
@@ -1097,7 +1486,11 @@ async function handler5(req, res) {
     if (taken) return fail(409, "That subdomain is taken.");
     const [order] = await query("select user_id, status from subdomains where name = $1", [site.subdomain]);
     if (order && order.user_id !== user.id) return fail(409, "That subdomain is taken.");
-    if (site.status === "deployed" && !admin && order?.status !== "active") {
+    const [own] = await query(
+      "select 1 as ok from domain_orders where user_id = $1 and site = $2 and status = 'active'",
+      [user.id, site.subdomain]
+    );
+    if (site.status === "deployed" && !admin && order?.status !== "active" && !own) {
       return fail(402, "Buy this subdomain under Domains before publishing.");
     }
     const [saved] = await query(
@@ -1116,10 +1509,18 @@ async function handler5(req, res) {
 
 // api/site.js
 var esc = (v) => String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-async function handler6(req, res) {
+async function handler8(req, res) {
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   try {
-    const [row] = await query("select data from sites where subdomain = $1", [String(req.query.name || "")]);
+    let row;
+    if (req.query.name) {
+      [row] = await query("select data from sites where subdomain = $1", [String(req.query.name)]);
+    } else {
+      const host = String(req.headers.host || "").toLowerCase().replace(/^www\./, "");
+      const [order] = await query("select user_id, site from domain_orders where domain = $1 and status = 'active'", [host]);
+      if (!order) return res.redirect(302, appUrl());
+      [row] = await query("select data from sites where subdomain = $1 and user_id = $2", [order.site, order.user_id]);
+    }
     const site = row && JSON.parse(row.data);
     if (!site || site.status !== "deployed") return res.status(404).send("<h1>Site not found</h1>");
     const t = THEMES[site.settings.theme];
@@ -1137,6 +1538,8 @@ async function handler6(req, res) {
 
 // entry.js
 var routes = {
+  "realdomains": handler4,
+  "pay/callback": handler3,
   "domains": handler2,
   "auth/delete": delete_default,
   "auth/deriv/token": token_default,
@@ -1147,16 +1550,16 @@ var routes = {
   "auth/password": password_default,
   "auth/google/start": start_default,
   "auth/google/callback": callback_default,
-  "auth/deriv/start": handler3,
-  "auth/deriv/callback": handler4,
-  "sites": handler5,
-  "site": handler6
+  "auth/deriv/start": handler5,
+  "auth/deriv/callback": handler6,
+  "sites": handler7,
+  "site": handler8
 };
-function handler7(req, res) {
+function handler9(req, res) {
   const route = routes[[].concat(req.query.__path || []).join("/")];
   if (!route) return res.status(404).json({ error: "Not found." });
   return route(req, res);
 }
 export {
-  handler7 as default
+  handler9 as default
 };
