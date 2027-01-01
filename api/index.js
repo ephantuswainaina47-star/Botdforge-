@@ -614,11 +614,13 @@ function handler3(req, res) {
 
 // lib/registrar.js
 var env2 = process.env;
-async function call2(path, body) {
+async function call2(path, body, anonymous) {
   const url = new URL("https://api.vercel.com" + path);
-  if (env2.VERCEL_TEAM_ID) url.searchParams.set("teamId", env2.VERCEL_TEAM_ID);
   const headers = { "Content-Type": "application/json" };
-  if (env2.VERCEL_TOKEN) headers.Authorization = "Bearer " + env2.VERCEL_TOKEN;
+  if (!anonymous) {
+    if (env2.VERCEL_TEAM_ID) url.searchParams.set("teamId", env2.VERCEL_TEAM_ID);
+    if (env2.VERCEL_TOKEN) headers.Authorization = "Bearer " + env2.VERCEL_TOKEN;
+  }
   const response = await fetch(url, body ? { method: "POST", headers, body: JSON.stringify(body) } : { headers });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -629,14 +631,22 @@ async function call2(path, body) {
   }
   return data;
 }
+async function lookup(path) {
+  try {
+    return await call2(path, void 0, true);
+  } catch (error) {
+    if (!env2.VERCEL_TOKEN || error.status !== 401 && error.status !== 403) throw error;
+    return call2(path);
+  }
+}
 var canBuy = () => Boolean(env2.VERCEL_TOKEN && env2.VERCEL_PROJECT_ID);
 var maxUsd = () => Number(env2.DOMAIN_MAX_USD) || 15;
 async function quote(domain) {
   try {
     const name = encodeURIComponent(domain);
-    const { available } = await call2(`/v1/registrar/domains/${name}/availability`);
+    const { available } = await lookup(`/v1/registrar/domains/${name}/availability`);
     if (!available) return null;
-    const price = await call2(`/v1/registrar/domains/${name}/price`);
+    const price = await lookup(`/v1/registrar/domains/${name}/price`);
     const cost = Number(price.purchasePrice);
     if (!(cost > 0) || cost > maxUsd() || price.years !== 1) return null;
     const markup = env2.DOMAIN_MARKUP === void 0 ? 2 : Number(env2.DOMAIN_MARKUP) || 0;
@@ -653,7 +663,7 @@ async function quote(domain) {
     throw error;
   }
 }
-var currentCost = async (domain) => Number((await call2(`/v1/registrar/domains/${encodeURIComponent(domain)}/price`)).purchasePrice);
+var currentCost = async (domain) => Number((await lookup(`/v1/registrar/domains/${encodeURIComponent(domain)}/price`)).purchasePrice);
 var buyDomain = (domain, price, contact) => call2(`/v1/registrar/domains/${encodeURIComponent(domain)}/buy`, {
   autoRenew: false,
   years: 1,
@@ -859,6 +869,9 @@ async function handler4(req, res) {
     return res.status(200).json({ saved: true });
   } catch (error) {
     console.error(error);
+    if (error.status === 401 || error.status === 403) {
+      return fail(502, "Vercel rejected the domain token. The owner must replace VERCEL_TOKEN.");
+    }
     return fail(500, "Server error. Please try again.");
   }
 }
